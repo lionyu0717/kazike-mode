@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""gemini-ask: Gemini planning & UX/copy advisor wrapper for Kazike Mode.
+
+Usage:
+  gemini-ask <dir> "<task>"                     Independent architecture/plan draft
+  gemini-ask --copy <dir> "<task>"              UI copy & UX advisor
+  gemini-ask --resume <session_id> <dir> "<q>"  Follow up on an existing session
+
+Backends (--backend or KAZIKE_GEMINI_BACKEND):
+  auto   (default) Priority: KAZIKE_GEMINI_CMD (custom) -> `agy` -> `gemini`
+  gemini Official Gemini CLI (`gemini -p ... --approval-mode plan --output-format stream-json`)
+  agy    Antigravity CLI (`agy -p ... --mode plan --sandbox --output-format stream-json`)
+  custom Command template in KAZIKE_GEMINI_CMD (supports {cwd}, {model}, {resume}, {prompt};
+         if {prompt} is omitted, prompt is passed on stdin)
+
+Read-only behavior:
+  - Requests plan mode on supported backends and checks file (size, mtime) fingerprints
+    after execution (skipping .git, node_modules, .venv, __pycache__, and the runs dir).
+  - Note: Gemini CLI non-interactive plan mode and custom backends do not provide a hard
+    OS-level read-only sandbox; for strict write protection, run against an isolated copy.
+  - Exits with code 3 if tracked files changed, code 2 on backend failure/timeout/error status.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kz_common as kz  # noqa: E402
+
+ERROR_STATUSES = {"error", "failed", "failure", "cancelled", "canceled", "timeout"}
+
+
+def detect_backend(requested: str) -> str:
+    choice = requested if requested != "auto" else os.environ.get("KAZIKE_GEMINI_BACKEND", "auto")
+    if choice != "auto":
+        return choice
+    if os.environ.get("KAZIKE_GEMINI_CMD"):
+        return "custom"
+    if shutil.which(os.environ.get("KAZIKE_AGY_BIN", "agy")):
+        return "agy"
+    if shutil.which(os.environ.get("KAZIKE_GEMINI_BIN", "gemini")):
+        return "gemini"
+    sys.exit(
+        "gemini-ask: no supported backend found. Install `gemini` (@google/gemini-cli) or `agy`, "
+        "or set KAZIKE_GEMINI_CMD."
+    )
+
+
+def build_command(
+    backend: str,
+    prompt: str,
+    cwd: Path,
+    model: str | None,
+    resume: str | None,
+    timeout_min: float,
+) -> tuple[list[str], str | None, str]:
+    if backend == "agy":
+        binary = os.environ.get("KAZIKE_AGY_BIN", "agy")
+        resolved = shutil.which(binary) or binary
+        if not shutil.which(binary) and not Path(binary).exists():
+            sys.exit(f"gemini-ask: Antigravity CLI not found: '{binary}'")
+        cmd = [
+            resolved,
+            "-p",
+            prompt,
+            "--mode",
+            "plan",
+            "--sandbox",
+            "--output-format",
+            "stream-json",
+            "--print-timeout",
+            f"{max(int(timeout_min), 1)}m",
+        ]
+        if model:
+            cmd += ["--model", model]
+        if resume:
+            cmd += ["--conversation", resume]
+        return cmd, None, f"agy/{model or 'default'}"
+
+    if backend == "gemini":
+        binary = os.environ.get("KAZIKE_GEMINI_BIN", "gemini")
+        resolved = shutil.which(binary) or binary
+        if not shutil.which(binary) and not Path(binary).exists():
+            sys.exit(f"gemini-ask: Gemini CLI not found: '{binary}'")
+        cmd = [
+            resolved,
+            "-p",
+            prompt,
+            "--approval-mode",
+            "plan",
+            "--output-format",
+            "stream-json",
+        ]
+        if model:
+            cmd += ["-m", model]
+        if resume:
+            cmd += ["--resume", resume]
+        return cmd, None, f"gemini/{model or 'default'}"
+
+    if backend == "custom":
+        tpl = os.environ.get("KAZIKE_GEMINI_CMD", "").strip()
+        if not tpl:
+            sys.exit("gemini-ask: --backend custom requires KAZIKE_GEMINI_CMD")
+        tokens = shlex.split(tpl)
+        uses_prompt_placeholder = any("{prompt}" in tok for tok in tokens)
+        cmd = [
+            tok.format(
+                cwd=str(cwd),
+                model=model or "",
+                resume=resume or "",
+                prompt=prompt,
+            )
+            for tok in tokens
+        ]
+        return cmd, (None if uses_prompt_placeholder else prompt), f"custom/{model or 'default'}"
+
+    sys.exit(f"gemini-ask: unknown backend '{backend}'")
+
+
+def parse_stream_output(backend: str, raw_path: Path) -> tuple[str, str | None, str | None]:
+    text = raw_path.read_text(encoding="utf-8", errors="replace") if raw_path.exists() else ""
+    if backend == "custom":
+        return text.strip(), None, None
+
+    final = ""
+    sid: str | None = None
+    status: str | None = None
+    assistant_chunks: list[str] = []
+
+    for line in text.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+
+        # Antigravity CLI format
+        if ev.get("event") == "result":
+            res = ev.get("result") or {}
+            final = str(res.get("response") or final)
+            sid = res.get("conversation_id") or sid
+            status = str(res["status"]) if res.get("status") is not None else status
+        elif ev.get("step_update") and not sid:
+            sid = (ev.get("step_update") or {}).get("conversation_id") or sid
+
+        # Official Gemini CLI stream-json format
+        ev_type = ev.get("type")
+        if ev_type == "init" and ev.get("session_id"):
+            sid = str(ev["session_id"])
+        elif ev_type == "message" and ev.get("role") == "assistant" and ev.get("content"):
+            assistant_chunks.append(str(ev["content"]))
+        elif ev_type == "result":
+            if ev.get("response"):
+                final = str(ev["response"])
+            if ev.get("status") is not None:
+                status = str(ev["status"])
+            if ev.get("session_id"):
+                sid = str(ev["session_id"])
+
+    if not final and assistant_chunks:
+        final = "".join(assistant_chunks)
+    if not final and text.strip():
+        non_json = [ln for ln in text.splitlines() if not ln.lstrip().startswith("{")]
+        if non_json:
+            final = "\n".join(non_json).strip()
+    return final, sid, status
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="gemini-ask", description="Gemini advisor for Kazike Mode")
+    ap.add_argument("--copy", action="store_true", help="UI copy & UX advisor mode (default: independent plan)")
+    ap.add_argument("--resume", metavar="SESSION_ID", help="Resume a previous advisor session")
+    ap.add_argument("--backend", choices=["auto", "gemini", "agy", "custom"], default="auto")
+    ap.add_argument("--model", default=os.environ.get("KAZIKE_GEMINI_MODEL"), help="Override Gemini model")
+    ap.add_argument("--runs-dir", help="Override directory for saving run logs")
+    ap.add_argument("--timeout", type=float, default=20, help="Timeout in minutes (default: 20)")
+    ap.add_argument("dir", help="Target repository or working directory")
+    ap.add_argument("task", help="Raw user request + necessary context (never pass your own draft)")
+    args = ap.parse_args()
+
+    cwd = Path(args.dir).expanduser().resolve()
+    if not cwd.is_dir():
+        sys.exit(f"gemini-ask: directory not found: {cwd}")
+
+    backend = detect_backend(args.backend)
+    scene = "文案与交互" if args.copy else "方案"
+    prompt = f"{kz.section('GEMINI.md', scene)}\n\n# 任务\n{args.task}\n\n（工作目录：{cwd}）\n"
+
+    out_root = kz.runs_dir(args.runs_dir)
+    prefix = kz.next_prefix(out_root, "gemini")
+    raw_path = prefix.with_suffix(".jsonl")
+    err_path = prefix.with_suffix(".err")
+
+    cmd, stdin_text, sig = build_command(backend, prompt, cwd, args.model, args.resume, args.timeout)
+
+    before = kz.fingerprint(cwd, ignore_paths={out_root})
+    with kz.Timer() as t:
+        rc, timed_out = kz.run_process(cmd, cwd, raw_path, err_path, args.timeout, stdin_text=stdin_text)
+    touched = kz.changed(before, kz.fingerprint(cwd, ignore_paths={out_root}))
+
+    final, sid, status = parse_stream_output(backend, raw_path)
+    u = kz.usage(raw_path)
+    prefix.with_suffix(".prompt.md").write_text(prompt, encoding="utf-8")
+    prefix.with_suffix(".md").write_text(final or "", encoding="utf-8")
+
+    head = (
+        f"# gemini-ask · {scene} · {sig}\n"
+        f"session {sid or 'none'} · exit {rc}{' (timeout)' if timed_out else ''}"
+        f"{f' · status {status}' if status else ''} · {t.secs:.0f}s · {kz.fmt_usage(u)}\n"
+        f"raw log: {raw_path}\n"
+    )
+    print(head)
+
+    if touched:
+        sample = ", ".join(touched[:10]) + (" ..." if len(touched) > 10 else "")
+        print(f"WARNING: advisor modified files in working directory: {sample}", file=sys.stderr)
+        if final:
+            print(final)
+        sys.exit(3)
+
+    if timed_out:
+        print(f"gemini-ask: timed out after {args.timeout} min (exit {rc})", file=sys.stderr)
+        sys.exit(2)
+
+    bad_status = bool(status and status.strip().lower() in ERROR_STATUSES)
+    if rc != 0 or bad_status:
+        tail = err_path.read_text(encoding="utf-8", errors="replace")[-800:] if err_path.exists() else ""
+        if final:
+            print(final)
+        print(
+            f"gemini-ask: backend failed (exit {rc}, status {status or 'n/a'}). {tail.strip()}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    if not final:
+        tail = err_path.read_text(encoding="utf-8", errors="replace")[-800:] if err_path.exists() else ""
+        print(f"gemini-ask: empty response (exit {rc}, status {status or 'n/a'}). {tail.strip()}", file=sys.stderr)
+        sys.exit(2)
+
+    print(final)
+
+
+if __name__ == "__main__":
+    main()

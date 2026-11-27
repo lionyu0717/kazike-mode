@@ -1,0 +1,8 @@
+{
+  "name": "kazike-mode-browser",
+  "private": true,
+  "description": "Pinned Playwright MCP dependency for codex-browser (installs its matching Playwright & Chromium revision)",
+  "dependencies": {
+    "@playwright/mcp": "0.0.86"
+  }
+}

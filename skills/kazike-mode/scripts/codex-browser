@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""codex-browser: Delegate complex browser automation & data fetching to Codex + Playwright MCP.
+
+Usage:
+  codex-browser "<full task>"                      Run with disposable isolated profile (default, parallel-safe)
+  codex-browser --persistent "<full task>"         Run with dedicated persistent login profile
+  codex-browser --resume <session_id> "<follow>"   Continue an existing browser session
+  codex-browser --login <url>                      Open headed Chromium for the user to log in once
+
+Security & isolation:
+  - Uses Playwright's bundled Chromium (headless) via @playwright/mcp; never opens user's Chrome.
+  - Defaults to an ephemeral isolated profile; --persistent opts into the dedicated login profile
+    (~/.kazike-mode/browser-profile, chmod 700 on creation, flock-locked).
+  - Enforces an explicit MCP tool allowlist (`enabled_tools`) so code execution, network inspection,
+    cookie/storage access, and local file upload tools are never exposed.
+  - Runs Codex itself in read-only sandbox mode.
+  - Exits with code 4 if Codex reports '需要用户' (login / 2FA / CAPTCHA / payment required).
+
+Setup (once):
+  cd <skill>/scripts/browser && npm install && npx playwright install chromium
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kz_common as kz  # noqa: E402
+
+BROWSER_DIR = kz.SCRIPTS_DIR / "browser"
+
+# Strict allowlist of safe browsing & extraction tools (blocks browser_run_code,
+# browser_run_code_unsafe, browser_evaluate, browser_network_request*, browser_cookie_*,
+# browser_localstorage_*, browser_file_upload, browser_drop, and any unknown future tools).
+ALLOWED_TOOLS = [
+    "browser_navigate",
+    "browser_navigate_back",
+    "browser_snapshot",
+    "browser_take_screenshot",
+    "browser_click",
+    "browser_type",
+    "browser_fill_form",
+    "browser_select_option",
+    "browser_press_key",
+    "browser_hover",
+    "browser_drag",
+    "browser_handle_dialog",
+    "browser_wait_for",
+    "browser_tabs",
+    "browser_resize",
+    "browser_close",
+]
+NEED_USER_MARKER = "需要用户"
+
+
+def mcp_cli_path() -> Path:
+    override = os.environ.get("KAZIKE_PLAYWRIGHT_MCP_CLI")
+    if override:
+        return Path(override).expanduser().resolve()
+    return BROWSER_DIR / "node_modules" / "@playwright" / "mcp" / "cli.js"
+
+
+def profile_path() -> Path:
+    return Path(
+        os.environ.get("KAZIKE_BROWSER_PROFILE", Path.home() / ".kazike-mode" / "browser-profile")
+    ).expanduser().resolve()
+
+
+def toml_list(items: list[str]) -> str:
+    return "[" + ",".join(json.dumps(str(x)) for x in items) + "]"
+
+
+def mcp_args(cli_path: Path, out_dir: Path, isolated: bool, prof: Path) -> list[str]:
+    cli_args = [
+        str(cli_path),
+        "--headless",
+        "--browser",
+        "chromium",
+        "--output-dir",
+        str(out_dir),
+        "--viewport-size",
+        "1440x900",
+    ]
+    cli_args += ["--isolated"] if isolated else ["--user-data-dir", str(prof)]
+    overrides = [
+        'mcp_servers.browser.command="node"',
+        f"mcp_servers.browser.args={toml_list(cli_args)}",
+        f"mcp_servers.browser.enabled_tools={toml_list(ALLOWED_TOOLS)}",
+        "mcp_servers.browser.startup_timeout_sec=60",
+        "mcp_servers.browser.tool_timeout_sec=180",
+    ]
+    return [tok for ov in overrides for tok in ("-c", ov)]
+
+
+def lock_profile(prof: Path):
+    existed = prof.exists()
+    prof.mkdir(parents=True, exist_ok=True)
+    if not existed:
+        os.chmod(prof, 0o700)
+    lock_file = open(prof.parent / "codex-browser.lock", "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_file.close()
+        sys.exit(
+            "codex-browser: another process is using the persistent login profile. "
+            "Run without --persistent for stateless parallel runs, or wait for it to finish."
+        )
+    return lock_file
+
+
+def login(url: str, prof: Path) -> None:
+    lk = lock_profile(prof)
+    pw_mod = str(BROWSER_DIR / "node_modules" / "playwright")
+    js = (
+        f"const {{ chromium }} = require({json.dumps(pw_mod)});"
+        f"(async () => {{"
+        f"const c = await chromium.launchPersistentContext({json.dumps(str(prof))}, "
+        f"{{ headless: false, viewport: null }});"
+        f"const p = c.pages()[0] || await c.newPage(); await p.goto({json.dumps(url)});"
+        f"await new Promise(r => c.on('close', r));"
+        f"}})();"
+    )
+    print(
+        f"Opened dedicated Playwright Chromium: {url}\n"
+        "Complete login in that window, then close the browser window to finish."
+    )
+    try:
+        rc = subprocess.run(["node", "-e", js], cwd=str(BROWSER_DIR)).returncode
+    finally:
+        lk.close()
+    print("Login session saved." if rc == 0 else f"Browser exited abnormally ({rc}).")
+    sys.exit(0 if rc == 0 else 2)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="codex-browser", description="Browser automation via Codex + Playwright MCP")
+    ap.add_argument("--resume", metavar="SESSION_ID", help="Resume a previous browser session")
+    ap.add_argument("--login", metavar="URL", help="Open headed Chromium for one-time manual login")
+    ap.add_argument("--persistent", action="store_true", help="Use dedicated persistent login profile (default: isolated)")
+    ap.add_argument("--isolated", action="store_true", help="Disposable empty profile (default, kept for compatibility)")
+    ap.add_argument("-o", "--out", help="Output directory for screenshots and extracted artifacts")
+    ap.add_argument("--model", help="Override Codex model (or set KAZIKE_CODEX_MODEL)")
+    ap.add_argument("--runs-dir", help="Override directory for saving run logs")
+    ap.add_argument("--timeout", type=float, default=60, help="Timeout in minutes (default: 60)")
+    ap.add_argument("task", nargs="?", help="Complete browser task (URLs, steps, data to return)")
+    args = ap.parse_args()
+
+    cli_path = mcp_cli_path()
+    prof = profile_path()
+    if not cli_path.exists():
+        sys.exit(
+            f"codex-browser: Playwright MCP not installed at {cli_path}.\n"
+            f"Run: cd {BROWSER_DIR} && npm install && npx playwright install chromium"
+        )
+    if args.login:
+        login(args.login, prof)
+    if not args.task:
+        ap.error("task is required unless --login is provided")
+    if args.persistent and args.isolated:
+        ap.error("cannot specify both --persistent and --isolated")
+
+    isolated = not args.persistent
+    out_root = kz.runs_dir(args.runs_dir)
+    prefix = kz.next_prefix(out_root, "browser")
+    raw_path = prefix.with_suffix(".jsonl")
+    err_path = prefix.with_suffix(".err")
+    last_msg = prefix.with_suffix(".last.txt")
+
+    sessions_p = out_root / "browser-sessions.json"
+    saved_dir = (
+        kz.atomic_update_json(sessions_p, lambda d: d.get(args.resume))
+        if args.resume
+        else None
+    )
+
+    if args.out:
+        out_dir = Path(args.out).expanduser().resolve()
+    elif saved_dir:
+        out_dir = Path(saved_dir)
+    else:
+        out_dir = out_root / prefix.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        cmd, sig = kz.codex_base_cmd(
+            sandbox="read-only",
+            cwd=out_dir,
+            last_msg=last_msg,
+            resume=args.resume,
+            model=args.model,
+            deep=False,
+            extra_args=mcp_args(cli_path, out_dir, isolated, prof),
+        )
+    except FileNotFoundError as exc:
+        sys.exit(f"codex-browser: {exc}")
+
+    prompt = (
+        f"{kz.section('CODEX.md', '浏览器')}\n\n"
+        f"# 输出目录\n{out_dir}\n"
+        "截图用 browser_take_screenshot，filename 只写文件名（会存进这个目录）。\n\n"
+        f"# 任务\n{args.task}\n"
+    )
+    prefix.with_suffix(".prompt.md").write_text(prompt, encoding="utf-8")
+
+    lk = None if isolated else lock_profile(prof)
+    before = {p.name for p in out_dir.iterdir()}
+    try:
+        with kz.Timer() as t:
+            rc, timed_out = kz.run_process(cmd, out_dir, raw_path, err_path, args.timeout, stdin_text=prompt)
+    finally:
+        if lk:
+            lk.close()
+
+    final, sid = kz.parse_codex_output(raw_path, last_msg)
+    if sid:
+        kz.atomic_update_json(sessions_p, lambda d: d.__setitem__(sid, str(out_dir)))
+
+    u = kz.usage(raw_path)
+    files = sorted(p for p in out_dir.iterdir() if p.name not in before)
+    need_user = NEED_USER_MARKER in (final or "")[:200]
+    mode_label = "isolated profile" if isolated else "persistent profile"
+    receipt = (
+        f"# codex-browser · {sig} · {mode_label}\n"
+        f"session {sid or 'none'} · exit {rc}{' (timeout)' if timed_out else ''} · {t.secs:.0f}s · {kz.fmt_usage(u)}\n"
+        f"raw log: {raw_path}\n"
+        f"output dir: {out_dir}\n\n"
+        "## New Files\n" + ("\n".join(f"- {p}" for p in files) or "(none)") + "\n\n"
+        "## Raw Data from Codex (orchestrator writes human-facing copy)\n"
+        f"{final or '(no final message)'}\n"
+    )
+    prefix.with_suffix(".md").write_text(receipt, encoding="utf-8")
+    print(receipt)
+    sys.exit(2 if (rc != 0 or timed_out) else 4 if need_user else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""codex-worker: Scoped Codex backend worker & 2-round code reviewer for Kazike Mode.
+
+Usage:
+  codex-worker <worktree> "<task>"                           Implement a scoped module (workspace-write)
+  codex-worker --resume <session_id> <worktree> "<q>"        Continue the same Codex session
+  codex-worker --review [--deep] [--force] <wt> "<notes>"    Read-only review (hard 2-round cap unless --force)
+
+Exit codes:
+  Coding mode: 0 on success, 2 on failure
+  Review mode: 0 no blocking issues, 1 blocking issues found or round cap reached, 2 error / unparseable output
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kz_common as kz  # noqa: E402
+
+MAX_ROUNDS = 2
+
+
+def git_run(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+
+
+def git_repo_root(cwd: Path) -> Path | None:
+    r = git_run(cwd, "rev-parse", "--show-toplevel")
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return Path(r.stdout.strip()).resolve()
+
+
+def collect_git_changes(wt: Path) -> tuple[str, str]:
+    """Return (status_text, full_diff_text) covering staged, unstaged, and untracked files."""
+    repo_root = git_repo_root(wt)
+    if repo_root is None:
+        return "(not a git repository — unable to collect git status/diff)", ""
+
+    r_human = git_run(repo_root, "status", "--porcelain", "-uall")
+    if r_human.returncode != 0:
+        return f"(git status failed: {r_human.stderr.strip()})", ""
+
+    r_z = subprocess.run(
+        ["git", "status", "--porcelain", "-z", "-uall"],
+        cwd=str(repo_root),
+        capture_output=True,
+    )
+    untracked: list[str] = []
+    if r_z.returncode == 0 and r_z.stdout:
+        entries = r_z.stdout.split(b"\x00")
+        i = 0
+        while i < len(entries):
+            entry = entries[i]
+            i += 1
+            if not entry:
+                continue
+            status = entry[:2].decode("utf-8", errors="replace")
+            path_bytes = entry[3:]
+            if status == "??":
+                untracked.append(path_bytes.decode("utf-8", errors="replace"))
+            elif status and status[0] in ("R", "C"):
+                i += 1  # skip original path entry in -z rename output
+
+    diff_parts: list[str] = []
+    r_staged = git_run(repo_root, "diff", "--cached")
+    if r_staged.returncode == 0 and r_staged.stdout:
+        diff_parts.append(r_staged.stdout)
+    r_unstaged = git_run(repo_root, "diff")
+    if r_unstaged.returncode == 0 and r_unstaged.stdout:
+        diff_parts.append(r_unstaged.stdout)
+    for rel_path in untracked:
+        r_new = git_run(repo_root, "diff", "--no-index", "--", "/dev/null", rel_path)
+        if r_new.returncode in (0, 1) and r_new.stdout:
+            diff_parts.append(r_new.stdout)
+
+    return r_human.stdout.strip() or "(no changes)", "".join(diff_parts)
+
+
+def parse_review(text: str | None) -> dict | None:
+    """Parse the final JSON object matching the expected review schema."""
+    dec = json.JSONDecoder()
+    src = text or ""
+    for match in reversed(list(re.finditer(r"\{", src))):
+        try:
+            val, _ = dec.raw_decode(src, match.start())
+        except ValueError:
+            continue
+        if not isinstance(val, dict) or "blocking" not in val:
+            continue
+        blocking = val.get("blocking")
+        suggestions = val.get("suggestions", [])
+        if not isinstance(blocking, list) or not isinstance(suggestions, list):
+            continue
+        if not all(isinstance(item, dict) for item in blocking):
+            continue
+        if not all(isinstance(item, dict) for item in suggestions):
+            continue
+        return val
+    return None
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="codex-worker", description="Codex worker & reviewer for Kazike Mode")
+    ap.add_argument("--resume", metavar="SESSION_ID", help="Resume an existing Codex session")
+    ap.add_argument("--review", action="store_true", help="Read-only code review mode")
+    ap.add_argument("--deep", action="store_true", help="Use deeper reasoning effort (default: xhigh)")
+    ap.add_argument("--force", action="store_true", help="Allow review past MAX_ROUNDS after user approval")
+    ap.add_argument("--model", help="Override Codex model (or set KAZIKE_CODEX_MODEL)")
+    ap.add_argument("--runs-dir", help="Override directory for saving run logs")
+    ap.add_argument("--timeout", type=float, default=120, help="Timeout in minutes (default: 120)")
+    ap.add_argument("worktree", help="Target git worktree or directory")
+    ap.add_argument("task", help="Task specification (interfaces + acceptance criteria) or review notes")
+    args = ap.parse_args()
+
+    wt = Path(args.worktree).expanduser().resolve()
+    if not wt.is_dir():
+        sys.exit(f"codex-worker: worktree not found: {wt}")
+
+    out_root = kz.runs_dir(args.runs_dir)
+    reviews_path = out_root / "reviews.json"
+    wt_key = str(wt)
+
+    if args.review and not args.force:
+        current_round = kz.atomic_update_json(reviews_path, lambda d: int(d.get(wt_key, 0)))
+        if current_round >= MAX_ROUNDS:
+            print(
+                f"[ESCALATE] Worktree {wt} has already reached the {MAX_ROUNDS}-round review cap.\n"
+                "Ask the user whether to ship anyway (允许上线) or continue reviewing.\n"
+                "If the user explicitly approves another round, re-run with --force."
+            )
+            sys.exit(1)
+
+    kind = "review" if args.review else "work"
+    scene = "审查" if args.review else "写代码"
+    sandbox = "read-only" if args.review else "workspace-write"
+    prefix = kz.next_prefix(out_root, kind)
+    raw_path = prefix.with_suffix(".jsonl")
+    err_path = prefix.with_suffix(".err")
+    last_msg = prefix.with_suffix(".last.txt")
+
+    try:
+        cmd, sig = kz.codex_base_cmd(
+            sandbox=sandbox,
+            cwd=wt,
+            last_msg=last_msg,
+            resume=args.resume,
+            model=args.model,
+            deep=args.deep,
+        )
+    except FileNotFoundError as exc:
+        sys.exit(f"codex-worker: {exc}")
+
+    prompt = f"{kz.section('CODEX.md', scene)}\n\n# 任务\n{args.task}\n"
+    prefix.with_suffix(".prompt.md").write_text(prompt, encoding="utf-8")
+
+    with kz.Timer() as t:
+        rc, timed_out = kz.run_process(cmd, wt, raw_path, err_path, args.timeout, stdin_text=prompt)
+
+    final, sid = kz.parse_codex_output(raw_path, last_msg)
+    u = kz.usage(raw_path)
+    head = (
+        f"# codex-worker · {scene} · {sig}{' (deep)' if args.deep else ''}\n"
+        f"session {sid or 'none'} · exit {rc}{' (timeout)' if timed_out else ''} · {t.secs:.0f}s · {kz.fmt_usage(u)}\n"
+        f"raw log: {raw_path}\n"
+    )
+
+    if not args.review:
+        status_after, diff = collect_git_changes(wt)
+        diff_path = prefix.with_suffix(".diff")
+        diff_path.write_text(diff, encoding="utf-8")
+        receipt = (
+            f"{head}\n## Worktree changes (git status)\n```\n{status_after}\n```\n"
+            f"diff: {diff_path}\n\n## Codex Receipt\n{final or '(no final message)'}\n"
+        )
+        prefix.with_suffix(".md").write_text(receipt, encoding="utf-8")
+        if rc == 0 and not timed_out:
+            kz.atomic_update_json(reviews_path, lambda d: d.__setitem__(wt_key, 0))
+        print(receipt)
+        sys.exit(0 if (rc == 0 and not timed_out) else 2)
+
+    # Review mode: never pass or burn a review round on backend failure/timeout
+    if rc != 0 or timed_out:
+        tail = err_path.read_text(encoding="utf-8", errors="replace")[-800:] if err_path.exists() else ""
+        msg = f"{head}\nReview backend failed (exit {rc}{' timeout' if timed_out else ''}).\n{tail.strip()}\n{final}\n"
+        prefix.with_suffix(".md").write_text(msg, encoding="utf-8")
+        print(msg, file=sys.stderr)
+        sys.exit(2)
+
+    verdict = parse_review(final)
+    if verdict is None:
+        prefix.with_suffix(".md").write_text(f"{head}\nFailed to parse valid review JSON:\n{final}\n", encoding="utf-8")
+        print(head + "\nFailed to parse valid review JSON (inspect raw log).", file=sys.stderr)
+        sys.exit(2)
+
+    def _inc_round(d: dict) -> int:
+        n = int(d.get(wt_key, 0)) + 1
+        d[wt_key] = n
+        return n
+
+    round_num = kz.atomic_update_json(reviews_path, _inc_round)
+    blocking = verdict["blocking"]
+    suggestions = verdict.get("suggestions", [])
+    lines = [
+        head,
+        f"## Review Round {round_num}: {len(blocking)} blocking, {len(suggestions)} suggestions",
+        str(verdict.get("summary", "")),
+        "\n### Blocking",
+    ]
+    lines += [
+        f"- {b.get('file', '')}: {b.get('issue', '')}\n  how: {b.get('how', '')}"
+        for b in blocking
+    ] or ["- (none)"]
+    lines.append("\n### Suggestions")
+    lines += [f"- {s.get('file', '')}: {s.get('issue', '')}" for s in suggestions] or ["- (none)"]
+
+    if blocking and round_num >= MAX_ROUNDS:
+        lines.append(
+            f"\n[ESCALATE] Reached max review rounds ({MAX_ROUNDS}) with {len(blocking)} blocking issue(s) remaining.\n"
+            "Ask the user to decide: ship anyway (允许上线) or continue reviewing (re-run with --force)."
+        )
+
+    report = "\n".join(lines) + "\n"
+    prefix.with_suffix(".md").write_text(report, encoding="utf-8")
+    print(report)
+    sys.exit(1 if blocking else 0)
+
+
+if __name__ == "__main__":
+    main()
